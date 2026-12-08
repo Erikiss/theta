@@ -142,3 +142,54 @@ its range. Test speakers, percent:
   change, and destroys the model (SER above 100%). The trained latents moved
   the weights further than a random latent does while keeping the model
   working.
+
+### Block: the above plus `layers.23.attention.out_proj` (1,127,498 weights, 4,405 Theta tokens in 3 windows)
+
+150 steps of 8 utterances. Learning rates: `weights` 3e-4 to 0.01, `lora`
+3e-3 to 0.03, `theta` 0.03 and 0.1. The best `lora` rate is the largest one
+tried, so that arm may be under-tuned.
+
+| arm | SER tonal | SER toneless | tone error | CER | ‖ΔW‖ |
+|---|---:|---:|---:|---:|---:|
+| baseline | 64.07 | 29.55 | 47.46 | 29.28 | 0 |
+| `weights` (lr 0.003) | **48.60** | 29.31 | **26.97** | 25.00 | 36.0 |
+| `lora` (rank 8, lr 0.03) | 50.03 | 29.42 | 28.61 | 25.63 | 69.5 |
+| `theta` (lr 0.03) | 51.02 | 29.15 | 30.38 | 25.43 | 127.3 |
+| `theta_reconstruction` | 64.15 | 29.41 | 47.62 | 29.03 | 40.9 |
+| `control_random_weights` | 64.15 | 29.67 | 47.46 | 29.19 | 127.3 |
+| `control_shuffled_theta` | 64.12 | 29.98 | 47.61 | 29.48 | 127.3 |
+
+The picture is the same with a full attention matrix in the latent space:
+`theta` minus `weights` is +1.8 to +3.1 points SER tonal and +2.7 to +4.2
+points tone error, `theta` minus `lora` +0.2 to +1.7 points SER tonal, and
+`weights` leads at every evaluation step but the first. A Theta step took
+about 16 s on this CPU against 0.7 s. Start check: weights 3e-8, logits 3e-6.
+
+Theta moved `out_proj.weight` by twice its own norm, at an effective rank of
+524 where fine-tuning's change has 225, and still kept the toneless SER.
+Its top-8 subspaces overlap those of the fine-tuning change by 0.19 (output)
+and 0.33 (input) against a chance level of 0.008, and those of the low-rank
+change by 0.09. Noise of the same norm on these tensors changes nothing,
+which also says the last layer's attention output has little leverage on the
+result here.
+
+### Exported model
+
+The baseline with the Theta change of the block run baked in, 15 utterances
+on one CPU thread: real-time factor 0.48, peak memory 2.01 GB, 315.5 M
+parameters. Theta adds nothing at inference, but this stand-in model itself
+sits at a 2 GB limit.
+
+## What these runs do and do not show
+
+- On this model and data, with `theta-200M`, the latent parameterization is a
+  working way to learn tones and a worse one than Adam on the same weights,
+  in quality per step and far more in time per step.
+- One seed, 300 test utterances, at most 400 steps, tensors at the very top
+  of the model only. Tensors deeper in the encoder, where tone has to be
+  extracted from the acoustics, were not tried: the feature cache has to be
+  cut below them and a Theta step grows with the number of tokens.
+- The baseline comes from another corpus, so part of every arm's gain is
+  learning this corpus's way of writing tones, not hearing them better.
+- `theta-1B` and `theta-3B`, more steps and a GPU are untested.
+- The syllable segmentation is an approximation, not a competition's scorer.
