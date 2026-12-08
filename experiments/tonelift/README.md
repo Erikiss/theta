@@ -86,3 +86,59 @@ at once. `leaf_weights()` and `pull_back()` do the same step in two passes:
 the task loss is differentiated to the weights first, then that gradient is
 pulled through the decoder one batch of windows at a time, so memory stays
 that of one batch however many tensors are adapted.
+
+## First results
+
+One CPU run each, one seed, on a stand-in for a competition setup: the public
+[`Professor/mms-300m-fongbe`](https://huggingface.co/Professor/mms-300m-fongbe)
+model, the first audio archive of the public
+[JML Fongbe corpus](https://huggingface.co/datasets/JaimeMaLangue/JML-fon-speech-v1)
+and `theta-200M`. 600 training utterances from 88 speakers, 150 dev
+utterances from 22, 300 test utterances from 32, no speaker shared. The
+baseline was trained on another corpus and writes almost no tones on this one
+(tone error 47%), so the adaptation mostly has to teach the top of the model
+to write tones.
+
+### Head: `lm_head` and the final layer norm (77,898 weights, 305 Theta tokens)
+
+400 steps of 8 utterances. Learning rates tried: `weights` 1e-4 to 0.1,
+`lora` 1e-3 to 0.1, `theta` 1e-3 to 0.3; each arm's best on dev lies inside
+its range. Test speakers, percent:
+
+| arm | SER tonal | SER toneless | tone error | CER | ‖ΔW‖ |
+|---|---:|---:|---:|---:|---:|
+| baseline | 64.07 | 29.55 | 47.46 | 29.28 | 0 |
+| `weights` (lr 0.01) | **45.76** | 28.59 | **23.29** | 22.90 | 47.5 |
+| `lora` (rank 8, lr 0.01) | 47.21 | 28.86 | 25.29 | 23.70 | 32.7 |
+| `theta` (lr 0.1) | 48.16 | 28.78 | 26.66 | 24.29 | 23.9 |
+| `theta_reconstruction` | 64.00 | 29.98 | 47.49 | 29.55 | 8.5 |
+| `control_random_weights` | 64.19 | 30.17 | 47.46 | 29.89 | 23.9 |
+| `control_shuffled_theta` | 64.85 | 30.42 | 47.55 | 29.70 | 23.9 |
+
+- **The Theta change carries real tone information.** It cuts the tone error
+  from 47.5% to 26.7% on unseen speakers (95% interval of the difference
+  −22.8 to −18.7 points) and leaves the toneless SER where it was. Changes of
+  the same norm without learned content do nothing to the tone error.
+- **It does not beat plain fine-tuning of the same tensors.** `theta` minus
+  `weights`: +1.6 to +3.2 points SER tonal, +2.3 to +4.5 points tone error.
+  The best `lora` run is about one point ahead of it as well (47.2 against
+  48.2; the two come from separate runs, so there is no interval).
+- **It is not faster either.** At every evaluation step the best `weights`
+  run is ahead of the best `theta` run (dev SER tonal after 50 steps: 52.2
+  against 57.8), and a step through the decoder took about 1.1 s against
+  0.4 s here.
+- **The start is exact, the reconstruction is not.** `W(z0)` differs from
+  `W0` by 7e-9 and its logits by 2e-6. `D(z0)` alone is 26% to 172% away from
+  these tensors in relative norm. That the reconstructed head still scores
+  like the baseline says these tensors tolerate that error; it is not
+  evidence that Theta reproduced them.
+- **Where the changes live.** The top-8 output (class) subspace of Theta's
+  change to `lm_head.weight` overlaps the fine-tuning change by 0.54 (chance
+  0.11), its input subspace by 0.15 (chance 0.008): the two find related
+  output directions and mostly different input directions. Theta's change has
+  the higher effective rank (64 against 49).
+- `control_random_latent` could not be matched in norm: on the shell a fully
+  random latent decodes to a change of norm 14.6, less than the trained
+  change, and destroys the model (SER above 100%). The trained latents moved
+  the weights further than a random latent does while keeping the model
+  working.
