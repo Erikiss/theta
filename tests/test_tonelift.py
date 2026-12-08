@@ -114,3 +114,38 @@ def test_tone_scores_separate_tones_from_segments() -> None:
     assert segment["tone_error"] == 0 and segment["ser_toneless"] == segment["ser_tonal"] == 10
     # precomposed and combining tone marks, and the Greek epsilon of older corpora, are the same text
     assert tone.normalize("kpεví") == tone.normalize("kpɛví")
+
+
+def test_unification_tells_shared_from_separate_tone_directions() -> None:
+    import unicodedata
+
+    from experiments.tonelift import factor
+
+    chars = [v for v in factor.VOWELS] + [unicodedata.normalize("NFC", v + m) for v in factor.VOWELS for m in factor.TONES.values()]
+    table = factor.tone_table({char: i for i, char in enumerate(chars)})
+    assert table.shape == (5, 4) and table.unique().numel() == 20
+    torch.manual_seed(0)
+    vowels, tones = torch.randn(5, 1, 64), torch.randn(1, 4, 64)
+    shared = torch.zeros(20, 64)
+    shared[table] = vowels + tones
+    separate = torch.randn(20, 64, requires_grad=True)
+    assert factor.unification(shared, table) > 0.999
+    assert 0.1 < factor.unification(separate, table) < 0.45
+    assert all(value > 0.999 for value in factor.per_tone(shared, table).values())
+    (1 - factor.unification(separate, table)).backward()
+    stepped = separate.detach() - 5.0 * separate.grad
+    assert factor.unification(stepped, table) > factor.unification(separate, table)
+
+    # Rows moved along a direction the frames never take: the weights score changes, the function's does not.
+    frames = torch.randn(200, 64)
+    frames[:, 0] = 0
+    moved = separate.detach().clone()
+    moved[table[:, 1:].flatten(), 0] += 100.0
+    assert factor.unification(moved, table) > 0.9
+    torch.testing.assert_close(factor.unification(moved, table, frames), factor.unification(separate.detach(), table, frames))
+    assert factor.unification(shared, table, frames) > 0.999
+    logits = torch.full((50, 20), -5.0)
+    tone_logits = torch.randn(50, 1, 4)
+    logits[:, table.flatten()] = (torch.randn(50, 5, 1) + tone_logits).flatten(1)
+    assert factor.tone_agreement(logits, table) > 0.999
+    assert factor.tone_agreement(torch.randn(50, 20) * 4, table) < 0.9

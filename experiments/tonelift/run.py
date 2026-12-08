@@ -30,7 +30,7 @@ from torch import nn
 from torch.func import functional_call
 
 from experiments.tonelift import anchored as A
-from experiments.tonelift import tone
+from experiments.tonelift import factor, tone
 
 
 def parse() -> argparse.Namespace:
@@ -46,6 +46,7 @@ def parse() -> argparse.Namespace:
     p.add_argument("--lr-theta", nargs="+", type=float, default=[0.01, 0.03])
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--no-shell", action="store_true", help="do not keep the latents on the prior's shell")
+    p.add_argument("--factor-weight", type=float, default=0.0, help="adds this times (1 - tone unification of lm_head on dev frames) to the loss: positive pushes the tone readout towards unified, negative towards fractured (see factor.py)")
     p.add_argument("--steps", type=int, default=150)
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--batch-size", type=int, default=8)
@@ -100,11 +101,13 @@ class Top(nn.Module):
         self.layer_norm = encoder.layer_norm
         self.lm_head = model.lm_head
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor, head: bool = True) -> torch.Tensor:
+        """Logits, or with ``head=False`` the hidden states the head reads."""
         for layer in self.layers:
             hidden = layer(hidden)
             hidden = hidden if torch.is_tensor(hidden) else hidden[0]
-        return self.lm_head(self.layer_norm(hidden))
+        hidden = self.layer_norm(hidden)
+        return self.lm_head(hidden) if head else hidden
 
 
 def cache_features(model, processor, rows, cut, device, path: Path):
@@ -143,10 +146,26 @@ class Task:
     def __init__(self, top, names, tokenizer, blank, features, rows, device) -> None:
         self.top, self.names, self.tokenizer, self.blank, self.device = top, names, tokenizer, blank, device
         self.features, self.rows = features, rows
+        self.table = factor.tone_table(tokenizer.get_vocab())
+        self.probes = 6
         self.targets = {
             split: [torch.tensor(tokenizer(target_text(r["transcription"])).input_ids) for r in rows[split]]
             for split in rows
         }
+
+    def unification(self, weights: A.Delta, on_weights: bool = False) -> torch.Tensor:
+        """Tone unification of the CTC head (factor.py) on the frames of a few dev utterances.
+
+        ``on_weights`` scores the head's rows themselves, which says less: see factor.py.
+        """
+        if on_weights:
+            return factor.unification(weights["lm_head.weight"], self.table)
+        named = {self.names[key]: value for key, value in weights.items()}
+        frames = [
+            functional_call(self.top, named, (self.features["dev"][i].float().to(self.device)[None],), {"head": False})[0]
+            for i in range(0, len(self.features["dev"]), max(len(self.features["dev"]) // self.probes, 1))
+        ]
+        return factor.unification(weights["lm_head.weight"], self.table, torch.cat(frames))
 
     def logits(self, weights: A.Delta, split: str, i: int) -> torch.Tensor:
         named = {self.names[key]: value for key, value in weights.items()}
@@ -196,6 +215,8 @@ def train(task: Task, args, params, weights_fn, lr, backward=None, after_step=No
         batch, indices = indices[: args.batch_size], indices[args.batch_size :]
         weights = weights_fn()
         loss = task.loss(weights, "train", batch)
+        if args.factor_weight:
+            loss = loss + args.factor_weight * (1 - task.unification(weights))
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         if backward is not None:
@@ -207,8 +228,10 @@ def train(task: Task, args, params, weights_fn, lr, backward=None, after_step=No
             with torch.no_grad():
                 current = {key: value.detach().clone() for key, value in weights_fn().items()}
             dev = total(task.score(current, "dev"))
+            dev["unification"] = float(task.unification(current))
+            dev["unification_weights"] = float(task.unification(current, on_weights=True))
             history.append({"step": step, "train_loss": loss.item(), **dev})
-            print(f"    step {step:4d}  loss {loss.item():.3f}  dev SER {dev['ser_tonal']:.2f}  toneless {dev['ser_toneless']:.2f}  tone {dev['tone_error']:.2f}", flush=True)
+            print(f"    step {step:4d}  loss {loss.item():.3f}  dev SER {dev['ser_tonal']:.2f}  toneless {dev['ser_toneless']:.2f}  tone {dev['tone_error']:.2f}  unified {dev['unification']:.3f}", flush=True)
             if dev["ser_tonal"] < best["ser_tonal"]:
                 best = {"step": step, "weights": current, **dev}
     return best, history
@@ -252,7 +275,7 @@ def main() -> None:
     assert all(splits.values()), "a split is empty"
 
     selected = {key: value for key, value in model.state_dict().items() if any(re.search(pattern, key) for pattern in args.select) and value.is_floating_point()}
-    assert selected, "--select matches no tensor"
+    assert "lm_head.weight" in selected, "--select must include lm_head.weight"
     layers = [int(m.group(1)) for key in selected if (m := re.search(r"encoder\.layers\.(\d+)\.", key))]
     cut = min(layers + [model.config.num_hidden_layers - 1])
     print(f"adapting {len(selected)} tensors, {sum(v.numel() for v in selected.values()):,} weights; replaying the model from layer {cut}")
@@ -270,7 +293,7 @@ def main() -> None:
     def report(name: str, delta: A.Delta | None, extra: dict | None = None) -> None:
         weights = w0 if delta is None else {key: w0[key] + delta[key].to(device) for key in w0}
         scores[name] = task.score(weights, "test")
-        results["arms"][name] = {**total(scores[name]), "delta_norm": 0.0 if delta is None else A.norm(delta), **(extra or {})}
+        results["arms"][name] = {**total(scores[name]), "unification": float(task.unification(weights)), "unification_weights": float(task.unification(weights, on_weights=True)), "delta_norm": 0.0 if delta is None else A.norm(delta), **(extra or {})}
         print(f"{name}: " + "  ".join(f"{k} {v:.2f}" for k, v in results["arms"][name].items() if isinstance(v, float)), flush=True)
         (out / "results.json").write_text(json.dumps(results, indent=1))
 
@@ -366,9 +389,9 @@ def main() -> None:
     for name, delta in deltas.items():
         save_file(delta, out / f"delta-{name}.safetensors")
 
-    print("\n| arm | SER tonal | SER toneless | tone error | CER | ‖ΔW‖ |\n|---|---:|---:|---:|---:|---:|")
+    print("\n| arm | SER tonal | SER toneless | tone error | CER | unified | ‖ΔW‖ |\n|---|---:|---:|---:|---:|---:|---:|")
     for name, r in results["arms"].items():
-        print(f"| {name} | {r['ser_tonal']:.2f} | {r['ser_toneless']:.2f} | {r['tone_error']:.2f} | {r['cer']:.2f} | {r['delta_norm']:.3f} |")
+        print(f"| {name} | {r['ser_tonal']:.2f} | {r['ser_toneless']:.2f} | {r['tone_error']:.2f} | {r['cer']:.2f} | {r['unification']:.3f} | {r['delta_norm']:.3f} |")
     for name, d in results["differences"].items():
         print(f"{name}: SER tonal {d['ser_tonal']}, toneless {d['ser_toneless']}, tone error {d['tone_error']} (95% over test speakers)")
 

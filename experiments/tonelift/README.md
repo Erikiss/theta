@@ -193,3 +193,57 @@ sits at a 2 GB limit.
   learning this corpus's way of writing tones, not hearing them better.
 - `theta-1B` and `theta-3B`, more steps and a GPU are untested.
 - The syllable segmentation is an approximation, not a competition's scorer.
+
+## Turning the tone readout towards unified or fractured
+
+Kumar, Clune, Lehman and Stanley's
+[fractured entangled representation hypothesis](https://arxiv.org/abs/2505.11581)
+contrasts a unified factored representation, where a regularity is
+represented once and reused, with a fractured entangled one. The paper gives no
+number for it. [`factor.py`](factor.py) defines one for this model: the
+vocabulary has every vowel with every tone as its own character, so tone is a
+regularity across vowels, and
+
+- **unification** is the share of what the tones add to the vowels' logits
+  that is the same for all five vowels (1 unified, 0.2 for unrelated
+  directions), measured on real frames;
+- **agreement** is a check that is never optimized: on the frames where the
+  model emits a vowel, how well the five vowels' tone distributions agree
+  (1 = the tone heard does not depend on the vowel).
+
+`--factor-weight λ` adds `λ · (1 − unification)` on six dev utterances to the
+loss of every arm. Head-only setting as above, best learning rates, 400
+steps; unification and agreement on 60 test-speaker utterances that neither
+training nor the regularizer saw (about 1,150 vowel frames):
+
+| arm | λ | SER tonal | tone error | unification | agreement |
+|---|---:|---:|---:|---:|---:|
+| baseline | | 64.07 | 47.46 | 0.556 | 0.970 |
+| `weights` | 0 | 45.76 | 23.29 | 0.379 | 0.838 |
+| `weights` | +3 | 45.82 | 23.86 | 0.995 | 0.948 |
+| `weights` | −3 | 46.19 | 24.47 | 0.005 | 0.777 |
+| `theta` | 0 | 48.16 | 26.66 | 0.531 | 0.881 |
+| `theta` | +3 | 48.78 | 27.06 | 0.996 | 0.968 |
+| `theta` | −3 | 51.06 | 30.43 | 0.005 | 0.852 |
+
+- **The dial works, also through Theta's latents, and carries over to unseen
+  speakers.** Unification goes to either end, and the check that was not
+  optimized moves the same way in both arms.
+- **It is nearly free for fine-tuning and not for Theta when turned down.**
+  `weights` stays within half a point of SER at both ends. `theta` loses 0.6
+  points when turned up and 2.9 when turned down.
+- **Without the dial, Theta is not clearly more unified.** Its agreement is a
+  little higher than fine-tuning's in both settings (0.881 against 0.838 here,
+  0.907 against 0.866 in the block run, where `lora` has 0.844), on one seed
+  and without an interval. Unification itself shows no consistent order of
+  the arms.
+- **Being more unified did not buy accuracy here**: the unified solutions
+  score like the others.
+- The baseline's high agreement is that of a model that hardly writes tones.
+- Two earlier versions of the score were useless and are worth knowing about.
+  On the head's rows alone, unification can be driven from 0.001 to 0.998
+  without changing the SER, by moving rows along directions the hidden states
+  never take. `unification(..., frames)` with a constant logit offset left in
+  rated every solution near 0.9. The score now uses frames and centers them;
+  it still weighs all frames, most of which emit the CTC blank, which is why
+  `tone_agreement` is reported next to it.
