@@ -294,3 +294,31 @@ speakers:
 - A change that includes the wide head cannot be baked into the original
   checkpoint; `export.py` refuses it. The head adds 0.3 M parameters to a
   315 M model.
+
+### The dial on the wide head
+
+`--factor-weight ±3` with the wide head (dense, `N = 256`), `weights` at
+0.003 and `theta` at 0.1, 400 steps. Agreement is measured on 60
+test-speaker utterances. Unification is measured here on the six dev
+utterances the regularizer itself uses, so it only says the regularizer
+reached its target; on the linear head it carried over to test speakers.
+
+| arm | λ | SER tonal | tone error | unification (dev) | agreement (test) |
+|---|---:|---:|---:|---:|---:|
+| `weights` | 0 | 44.07 | 21.75 | 0.61 | 0.85 |
+| `weights` | +3 | 45.29 | 23.71 | 1.00 | 0.97 |
+| `weights` | −3 | 44.92 | 22.90 | 0.00 | 0.77 |
+| `theta` | 0 | 49.13 | 28.39 | 0.52 | 0.87 |
+| `theta` | +3 | 49.01 | 27.98 | 1.00 | 0.95 |
+| `theta` | −3 | 49.31 | 28.35 | 0.00 | 0.85 |
+
+- **The dial works on the wide head too, in both arms**: agreement on unseen
+  speakers rises to 0.95 to 0.97 when turned up. Turned down it falls to 0.77
+  for `weights` and hardly moves for `theta` (0.85 from 0.87).
+- **For fine-tuning it now costs something**: 1.2 points SER turned up and
+  0.9 turned down, against under half a point on the linear head. The
+  unified wide head (45.29) is no better than the plain linear one (45.76,
+  different run).
+- **For Theta it is free on this head** (within 0.2 points either way), and
+  Theta stays 2.9 to 4.7 points behind fine-tuning turned up and 3.3 to 5.5
+  turned down.
