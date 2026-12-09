@@ -36,7 +36,10 @@ def main() -> None:
     model = Wav2Vec2ForCTC.from_pretrained(args.model).eval()
     if args.delta:
         state = model.state_dict()
-        for key, value in load_file(args.delta).items():
+        delta = load_file(args.delta)
+        if any(key not in state for key in delta):
+            raise SystemExit("this change adds tensors the model does not have (run.py --head-width); it cannot be baked into the checkpoint")
+        for key, value in delta.items():
             state[key] += value.to(state[key])
     if args.save:
         model.save_pretrained(args.save)

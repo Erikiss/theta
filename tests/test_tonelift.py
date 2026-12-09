@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F_
 from torch import nn
 
 from experiments.tonelift import anchored as A
@@ -149,3 +150,23 @@ def test_unification_tells_shared_from_separate_tone_directions() -> None:
     logits[:, table.flatten()] = (torch.randn(50, 5, 1) + tone_logits).flatten(1)
     assert factor.tone_agreement(logits, table) > 0.999
     assert factor.tone_agreement(torch.randn(50, 20) * 4, table) < 0.9
+    head, bias = torch.randn(20, 64), torch.randn(20)
+    torch.testing.assert_close(factor.unification_logits(frames @ head.T + bias, table), factor.unification(head, table, frames), rtol=1e-4, atol=1e-6)
+
+
+def test_wide_head_starts_at_zero_and_gates() -> None:
+    from experiments.tonelift.run import WideHead
+
+    torch.manual_seed(0)
+    hidden = torch.randn(7, 16)
+    for sparse in (False, True):
+        head = WideHead(16, 32, 5, sparse)
+        assert head(hidden).abs().max() == 0  # the model is unchanged at the start
+        nn.init.normal_(head.up.weight)
+        out = head(hidden)
+        assert out.shape == (7, 5) and out.abs().sum() > 0
+    assert head.gate.shape == (7, 32) and 0 < head.active < 1
+    off = head.gate <= 0
+    without = F_.linear(F_.leaky_relu(head.down(hidden) * head.scale.exp() + head.shift, 0.01) * ~off, head.up.weight, head.up.bias)
+    torch.testing.assert_close(out, without)
+    assert head.auxiliary.shape == (7, 5) and head.auxiliary.grad_fn is not None

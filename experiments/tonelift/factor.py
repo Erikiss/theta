@@ -87,3 +87,14 @@ def tone_agreement(logits: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
     mean = log_q.exp().mean(dim=1, keepdim=True)
     divergence = (log_q.exp() * (log_q - mean.clamp_min(1e-30).log())).sum(-1).mean(-1)
     return 1 - (divergence / torch.log(torch.tensor(2.0))).mean() / torch.log2(torch.tensor(5.0))
+
+
+def unification_logits(logits: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    """``unification`` from the logits of some frames, for a head of any shape.
+
+    For a linear head this equals ``unification(head, table, frames)``.
+    """
+    directions = logits[:, table[:, 1:]] - logits[:, table[:, :1]]  # frames, vowels, tones
+    directions = directions - directions.mean(dim=0, keepdim=True)
+    shared = directions.mean(dim=1, keepdim=True)
+    return directions.shape[1] * shared.square().sum() / directions.square().sum().clamp_min(1e-30)

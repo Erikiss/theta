@@ -247,3 +247,50 @@ training nor the regularizer saw (about 1,150 vowel frames):
   rated every solution near 0.9. The score now uses frames and centers them;
   it still weighs all frames, most of which emit the CTC blank, which is why
   `tone_agreement` is reported next to it.
+
+## A bigger head
+
+`--head-width N` puts a hidden layer of `N` units next to the linear CTC head;
+its output layer starts at zero, so the model is unchanged at the start and
+all arms adapt it together with the selected tensors. With
+`--head-sparsity λ` the hidden layer is the gated sparse head of SpaRTran
+("Simplicity is Key: An Unsupervised Pretraining Approach for Sparse Radio
+Channels", after the gated sparse autoencoder of Rajamanoharan et al.): the
+output layer is a dictionary with more atoms than classes, each frame may use
+only the atoms whose gate is open, and the gates learn through an auxiliary
+loss with the dictionary held fixed. That paper uses the sparse head for
+unsupervised pretraining and a separate, larger head downstream; here both
+ideas are applied to the supervised head directly.
+
+Tensors Theta's bundled store does not know get their layer-position
+embeddings from `--lape-url` (for `lm_head.weight` the embedding served
+there has cosine 0.997 with the stored one).
+
+Head-only setting as above, `N = 256` (281,418 more weights, 1,405 Theta
+tokens), 400 steps, `weights` at 1e-3 to 0.01, `theta` at 0.1 only, test
+speakers:
+
+| head | arm | SER tonal | tone error | agreement | open gates |
+|---|---|---:|---:|---:|---:|
+| linear | `weights` | 45.76 | 23.29 | 0.84 | |
+| linear | `theta` | 48.16 | 26.66 | 0.88 | |
+| wide | `weights` | **44.07** | **21.75** | 0.85 | |
+| wide | `theta` | 49.13 | 28.39 | 0.87 | |
+| wide, sparse (λ = 0.001) | `weights` | 44.56 | 22.46 | 0.84 | 3% |
+| wide, sparse (λ = 0.001) | `theta` | 47.92 | 26.16 | 0.88 | 1% |
+
+- **The bigger head helps fine-tuning**: 1.7 points SER tonal and 1.5 points
+  tone error over the linear head. The comparison is across runs, so without
+  an interval.
+- **The sparse head costs half a point of that** and uses about 8 of its 256
+  atoms per frame.
+- **Theta does not profit.** On the wide head it is a point worse than on the
+  linear one and 4.0 to 6.3 points SER behind fine-tuning; on the sparse head
+  2.5 to 4.2 points behind. It was run at one learning rate here, the best
+  one of the linear head, so it may be under-tuned. A Theta step took 4.5 s
+  against 0.4 s.
+- **Neither head changes how unified the tone readout is**: agreement stays
+  at 0.84 to 0.88 for all six.
+- A change that includes the wide head cannot be baked into the original
+  checkpoint; `export.py` refuses it. The head adds 0.3 M parameters to a
+  315 M model.

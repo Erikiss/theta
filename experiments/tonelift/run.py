@@ -47,6 +47,9 @@ def parse() -> argparse.Namespace:
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--no-shell", action="store_true", help="do not keep the latents on the prior's shell")
     p.add_argument("--factor-weight", type=float, default=0.0, help="adds this times (1 - tone unification of lm_head on dev frames) to the loss: positive pushes the tone readout towards unified, negative towards fractured (see factor.py)")
+    p.add_argument("--head-width", type=int, default=0, help="widen the CTC head: adds a hidden layer of this many units next to lm_head, starting at zero output, and adapts it too")
+    p.add_argument("--head-sparsity", type=float, default=None, help="with --head-width: make the hidden layer a gated sparse dictionary head and weigh its sparsity penalty by this")
+    p.add_argument("--lape-url", default="https://openrouter.ai/api/v1/embeddings", help="OpenAI-style embeddings endpoint serving qwen/qwen3-embedding-8b, for tensors Theta's bundled store lacks (key from LAPE_API_KEY)")
     p.add_argument("--steps", type=int, default=150)
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--batch-size", type=int, default=8)
@@ -91,11 +94,51 @@ def split_speakers(args, encodable) -> dict[str, list[dict]]:
 # ---------------------------------------------------------------- model
 
 
+class WideHead(nn.Module):
+    """A hidden layer next to the linear CTC head.  Its output layer starts at zero, so the model is unchanged.
+
+    With ``sparse``, the hidden layer is the gated sparse head of SpaRTran
+    ("Simplicity is Key", after Rajamanoharan et al.'s gated SAE): the columns
+    of ``up.weight`` are a dictionary over the classes, more atoms than
+    classes, and each frame may use only the atoms whose gate is open,
+
+        logits += up(leaky_relu(scale * pre + shift) * 1[pre > 0]),  pre = down(hidden).
+
+    The step function passes no gradient, so the gates learn through
+    ``auxiliary``: the same output computed from ``relu(pre)`` with the
+    dictionary held fixed.  ``gate`` holds ``pre`` for the sparsity penalty.
+    """
+
+    def __init__(self, features: int, width: int, classes: int, sparse: bool = False) -> None:
+        super().__init__()
+        self.down = nn.Linear(features, width)
+        self.up = nn.Linear(width, classes)
+        nn.init.zeros_(self.up.weight)
+        nn.init.zeros_(self.up.bias)
+        self.sparse = sparse
+        if sparse:
+            self.scale = nn.Parameter(torch.zeros(width))
+            self.shift = nn.Parameter(torch.zeros(width))
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        pre = self.down(hidden)
+        if not self.sparse:
+            return self.up(F.gelu(pre))
+        self.gate = pre
+        self.active = (pre > 0).float().mean()
+        self.auxiliary = F.linear(F.relu(pre), self.up.weight.detach(), self.up.bias.detach())
+        return self.up(F.leaky_relu(pre * self.scale.exp() + self.shift, 0.01) * (pre > 0))
+
+
+WIDE = "lm_head_wide."  # state-dict prefix of the WideHead tensors
+
+
 class Top(nn.Module):
     """The encoder layers from ``cut`` on, the final layer norm and the CTC head."""
 
-    def __init__(self, model, cut: int) -> None:
+    def __init__(self, model, cut: int, wide: WideHead | None = None) -> None:
         super().__init__()
+        self.wide = wide
         encoder = model.wav2vec2.encoder
         self.layers = nn.ModuleList(list(encoder.layers)[cut:])
         self.layer_norm = encoder.layer_norm
@@ -107,7 +150,13 @@ class Top(nn.Module):
             hidden = layer(hidden)
             hidden = hidden if torch.is_tensor(hidden) else hidden[0]
         hidden = self.layer_norm(hidden)
-        return self.lm_head(hidden) if head else hidden
+        if not head:
+            return hidden
+        logits = self.lm_head(hidden)
+        if self.wide is None:
+            return logits
+        self.wide.output = self.wide(hidden)
+        return logits + self.wide.output
 
 
 def cache_features(model, processor, rows, cut, device, path: Path):
@@ -148,6 +197,7 @@ class Task:
         self.features, self.rows = features, rows
         self.table = factor.tone_table(tokenizer.get_vocab())
         self.probes = 6
+        self.sparsity = 0.0
         self.targets = {
             split: [torch.tensor(tokenizer(target_text(r["transcription"])).input_ids) for r in rows[split]]
             for split in rows
@@ -160,25 +210,42 @@ class Task:
         """
         if on_weights:
             return factor.unification(weights["lm_head.weight"], self.table)
-        named = {self.names[key]: value for key, value in weights.items()}
-        frames = [
-            functional_call(self.top, named, (self.features["dev"][i].float().to(self.device)[None],), {"head": False})[0]
-            for i in range(0, len(self.features["dev"]), max(len(self.features["dev"]) // self.probes, 1))
-        ]
-        return factor.unification(weights["lm_head.weight"], self.table, torch.cat(frames))
+        logits = [self.logits(weights, "dev", i) for i in range(0, len(self.features["dev"]), max(len(self.features["dev"]) // self.probes, 1))]
+        return factor.unification_logits(torch.cat(logits), self.table)
 
     def logits(self, weights: A.Delta, split: str, i: int) -> torch.Tensor:
         named = {self.names[key]: value for key, value in weights.items()}
         hidden = self.features[split][i].float().to(self.device)[None]
         return functional_call(self.top, named, (hidden,))[0]
 
+    def ctc(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        log_probs = logits.log_softmax(-1)
+        return F.ctc_loss(log_probs[:, None], target[None], [len(log_probs)], [len(target)], blank=self.blank, reduction="sum", zero_infinity=True) / max(len(target), 1)
+
     def loss(self, weights: A.Delta, split: str, batch: list[int]) -> torch.Tensor:
+        """Mean CTC loss per target character; for a sparse wide head plus its sparsity penalty and auxiliary loss."""
         losses = []
+        wide = self.top.wide
         for i in batch:
-            log_probs = self.logits(weights, split, i).log_softmax(-1)
+            logits = self.logits(weights, split, i)
             target = self.targets[split][i].to(self.device)
-            losses.append(F.ctc_loss(log_probs[:, None], target[None], [len(log_probs)], [len(target)], blank=self.blank, reduction="sum", zero_infinity=True) / max(len(target), 1))
+            loss = self.ctc(logits, target)
+            if wide is not None and wide.sparse:
+                linear = (logits - wide.output[0]).detach()
+                loss = loss + self.sparsity * F.relu(wide.gate[0]).sum(-1).mean() + self.ctc(linear + wide.auxiliary[0], target)
+            losses.append(loss)
         return torch.stack(losses).mean()
+
+    @torch.no_grad()
+    def agreement(self, weights: A.Delta, split: str = "test", utterances: int = 60) -> dict[str, float]:
+        """Tone agreement (factor.py) and, for a sparse wide head, the share of open gates, on some utterances."""
+        logits, active = [], []
+        for i in range(min(utterances, len(self.rows[split]))):
+            logits.append(self.logits(weights, split, i))
+            if self.top.wide is not None and self.top.wide.sparse:
+                active.append(float(self.top.wide.active))
+        result = {"agreement": float(factor.tone_agreement(torch.cat(logits), self.table))}
+        return {**result, "open_gates": sum(active) / len(active)} if active else result
 
     @torch.no_grad()
     def score(self, weights: A.Delta, split: str) -> list[dict[str, int]]:
@@ -237,6 +304,26 @@ def train(task: Task, args, params, weights_fn, lr, backward=None, after_step=No
     return best, history
 
 
+def fetch_lape(url: str, tensors: A.Delta) -> A.Delta:
+    """Theta's layer-position embeddings for tensors its bundled store does not know."""
+    if not tensors:
+        return {}
+    import os
+    import urllib.request
+
+    from theta.lape import LAPE_CONFIG, LAYER_PROMPT, layer_string
+
+    texts = [LAYER_PROMPT + layer_string(key, tuple(value.shape)) for key, value in tensors.items()]
+    request = urllib.request.Request(
+        url,
+        json.dumps({"model": LAPE_CONFIG["api_model"], "input": texts}).encode(),
+        {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ.get('LAPE_API_KEY', 'sk-or-v1-none')}"},
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        data = sorted(json.load(response)["data"], key=lambda item: item["index"])
+    return {key: torch.tensor(item["embedding"]) for key, item in zip(tensors, data, strict=True)}
+
+
 def bootstrap(a, b, rows, key=("syllable_errors", "syllables"), n=2000, seed=0) -> list[float]:
     """95% interval of rate(a) - rate(b) in percent points, resampling test speakers."""
     speakers: dict[str, list[int]] = {}
@@ -281,11 +368,18 @@ def main() -> None:
     print(f"adapting {len(selected)} tensors, {sum(v.numel() for v in selected.values()):,} weights; replaying the model from layer {cut}")
 
     features = {name: cache_features(model, processor, rows, cut, device, out.parent / "tonelift-cache") for name, rows in splits.items()}
-    top = Top(model, cut)
+    wide = None
+    if args.head_width:
+        wide = WideHead(model.config.hidden_size, args.head_width, model.config.vocab_size, args.head_sparsity is not None).to(device).requires_grad_(False)
+        selected.update({WIDE + key: value for key, value in wide.state_dict().items()})
+        print(f"wide head: {args.head_width} hidden units, {sum(p.numel() for p in wide.parameters()):,} more weights")
+    top = Top(model, cut, wide)
     by_id = {id(p): name for name, p in top.named_parameters()}
     names = {key: by_id[id(p)] for key, p in model.named_parameters() if key in selected}
+    names.update({WIDE + key: "wide." + key for key in (wide.state_dict() if wide else {})})
     w0 = {key: value.detach().clone().to(device) for key, value in selected.items()}
     task = Task(top, names, tokenizer, model.config.pad_token_id, features, splits, device)
+    task.sparsity = args.head_sparsity or 0.0
 
     results: dict = {"args": vars(args), "tensors": {k: list(v.shape) for k, v in w0.items()}, "splits": {n: {"utterances": len(r), "speakers": len({x["speaker_id"] for x in r})} for n, r in splits.items()}, "arms": {}}
     scores, deltas = {}, {}
@@ -293,7 +387,7 @@ def main() -> None:
     def report(name: str, delta: A.Delta | None, extra: dict | None = None) -> None:
         weights = w0 if delta is None else {key: w0[key] + delta[key].to(device) for key in w0}
         scores[name] = task.score(weights, "test")
-        results["arms"][name] = {**total(scores[name]), "unification": float(task.unification(weights)), "unification_weights": float(task.unification(weights, on_weights=True)), "delta_norm": 0.0 if delta is None else A.norm(delta), **(extra or {})}
+        results["arms"][name] = {**total(scores[name]), "unification": float(task.unification(weights)), "unification_weights": float(task.unification(weights, on_weights=True)), **task.agreement(weights), "delta_norm": 0.0 if delta is None else A.norm(delta), **(extra or {})}
         print(f"{name}: " + "  ".join(f"{k} {v:.2f}" for k, v in results["arms"][name].items() if isinstance(v, float)), flush=True)
         (out / "results.json").write_text(json.dumps(results, indent=1))
 
@@ -332,7 +426,8 @@ def main() -> None:
         pipeline = WeightSpacePipeline.from_pretrained(args.theta).to(device)
         pipeline.model.requires_grad_(False)
         cpu_selected = {key: value.cpu() for key, value in selected.items()}
-        latent = A.AnchoredLatent(pipeline, cpu_selected, shell=not args.no_shell, batch_size=1 if device == "cpu" else 8)
+        lape = fetch_lape(args.lape_url, {key: value for key, value in cpu_selected.items() if key.startswith(WIDE)})
+        latent = A.AnchoredLatent(pipeline, cpu_selected, lape or None, shell=not args.no_shell, batch_size=1 if device == "cpu" else 8)
         if pipeline.lape_resolver.store is not None:  # the bundled store is large and no longer needed
             pipeline.lape_resolver.store.__dict__.pop("embeddings", None)
         start = latent.z.detach().clone()
